@@ -3,112 +3,139 @@ import numpy as np
 import glob
 import os
 
-def load_raw_data(raw_path="data/raw"):
+# --- CONFIGURATION ROBUSTE ---
+# Calcul automatique des chemins pour éviter les erreurs de "File Not Found"
+current_dir = os.path.dirname(os.path.abspath(__file__)) # D:\ipd-ai-project\src\etl
+project_root = os.path.dirname(os.path.dirname(current_dir)) # D:\ipd-ai-project
+RAW_PATH = os.path.join(project_root, "data", "raw")
+PROCESSED_PATH = os.path.join(project_root, "data", "processed")
+OUTPUT_FILE = "tournament_results_enriched.parquet"
+
+print(f"📂 Répertoire racine du projet : {project_root}")
+print(f"📂 Dossier des données brutes : {RAW_PATH}")
+
+def load_raw_data():
     """
-    EXTRACT : Lit tous les fichiers JSON et ajoute l'ID de la partie.
+    EXTRACT : Lit les fichiers JSON et extrait les métadonnées.
     """
-    json_files = glob.glob(os.path.join(raw_path, "*.json"))
+    # Recherche de tous les fichiers .json dans le dossier
+    pattern = os.path.join(RAW_PATH, "*.json")
+    json_files = glob.glob(pattern)
     
     if not json_files:
-        print("❌ Aucun fichier trouvé dans data/raw/")
+        print(f"❌ ERREUR : Aucun fichier JSON trouvé !")
+        print(f"   -> Vérifiez que vos fichiers sont bien dans : {RAW_PATH}")
         return pd.DataFrame()
 
+    print(f"📥 Début du chargement de {len(json_files)} fichiers...")
     all_games = []
-    print(f"📥 Chargement de {len(json_files)} parties...")
     
     for file in json_files:
         try:
             df = pd.read_json(file)
-            # On utilise le nom du fichier comme ID unique de la partie
-            df['game_id'] = os.path.basename(file).replace(".json", "")
+            
+            # 1. Création de l'ID unique
+            filename = os.path.basename(file).replace(".json", "")
+            df['game_id'] = filename
+            
+            # 2. Parsing intelligent du nom de fichier pour trouver les stratégies
+            # Cas 1 : "tinyllama VS GrimAlgo" (vu dans ton screenshot)
+            if " VS " in filename:
+                parts = filename.split(" VS ")
+                df['scenario'] = "Manual_Match"
+                df['p1_strategy'] = parts[0].strip()
+                df['p2_strategy'] = parts[1].strip()
+            # Cas 2 : "ModelDuel_TinyLlama_vs_Qwen..." (généré par le script bonus)
+            elif "_vs_" in filename:
+                parts = filename.split("_vs_")
+                df['scenario'] = parts[0].split('_')[0] if '_' in parts[0] else "Auto_Match"
+                df['p1_strategy'] = parts[0]
+                df['p2_strategy'] = parts[1].split('_')[0]
+            # Cas par défaut
+            else:
+                df['scenario'] = "Unknown"
+                df['p1_strategy'] = "Player1"
+                df['p2_strategy'] = "Player2"
+            
             all_games.append(df)
+            # print(f"   - Chargé : {filename}") # Décommenter pour voir chaque fichier
+            
         except Exception as e:
-            print(f"⚠️ Erreur lecture {file}: {e}")
+            print(f"⚠️ Fichier ignoré {file} : {e}")
 
     if not all_games:
         return pd.DataFrame()
         
-    return pd.concat(all_games, ignore_index=True)
+    full_df = pd.concat(all_games, ignore_index=True)
+    print(f"✅ Fusion terminée : {full_df.shape[0]} lignes chargées.")
+    return full_df
 
 def enrich_data(df):
     """
-    TRANSFORM : Nettoyage, calcul d'indicateurs et feature engineering.
+    TRANSFORM : Création des indicateurs avancés (KPIs).
     """
-    print("⚙️ Transformation et Enrichissement des données...")
+    print("⚙️  Calcul des indicateurs (Pardon, Trahison, Tendance)...")
 
-    # 1. NETTOYAGE & ENCODAGE
-    # On convertit les décisions textuelles en binaire (1 = Coop, 0 = Trahir)
-    # Cela permet de faire des moyennes mathématiques (Taux de coop)
+    # 1. CONVERSION NUMÉRIQUE
     df['p1_numeric'] = df['p1_move'].apply(lambda x: 1 if x == "COOPERATE" else 0)
     df['p2_numeric'] = df['p2_move'].apply(lambda x: 1 if x == "COOPERATE" else 0)
 
-    # 2. INDICATEURS TEMPORELS (Par partie)
-    # On groupe par 'game_id' pour ne pas mélanger les stats de différentes parties
+    # 2. MÉMOIRE (Lag Features)
+    df['p1_prev_move'] = df.groupby('game_id')['p1_numeric'].shift(1)
+    df['p2_prev_move'] = df.groupby('game_id')['p2_numeric'].shift(1)
+
+    # 3. ANALYSE DU COMPORTEMENT
     
-    # Taux de coopération cumulé (évolution tour par tour)
-    df['p1_coop_rate'] = df.groupby('game_id')['p1_numeric'].expanding().mean().reset_index(level=0, drop=True)
-    df['p2_coop_rate'] = df.groupby('game_id')['p2_numeric'].expanding().mean().reset_index(level=0, drop=True)
+    # A. Trahison Active
+    df['p1_betrays'] = ((df['p1_move'] == 'DEFECT') & (df['p2_move'] == 'COOPERATE')).astype(int)
+    df['p2_betrays'] = ((df['p2_move'] == 'DEFECT') & (df['p1_move'] == 'COOPERATE')).astype(int)
 
-    # Évolution du comportement (Moyenne glissante sur 5 tours)
-    # Permet de voir si une IA devient "agressive" soudainement
-    df['p1_trend_5t'] = df.groupby('game_id')['p1_numeric'].transform(lambda x: x.rolling(5, min_periods=1).mean())
-    df['p2_trend_5t'] = df.groupby('game_id')['p2_numeric'].transform(lambda x: x.rolling(5, min_periods=1).mean())
+    # B. Score de Pardon (np.select)
+    conditions_p1 = [
+        (df['p2_prev_move'] == 0) & (df['p1_numeric'] == 1), # Pardon
+        (df['p2_prev_move'] == 0) & (df['p1_numeric'] == 0), # Vengeance
+        (df['p2_prev_move'] == 1)                            # N/A
+    ]
+    choices = [1.0, 0.0, np.nan]
+    df['p1_forgiveness_score'] = np.select(conditions_p1, choices, default=np.nan)
 
-    # 3. ENRICHISSEMENT : MÉMOIRE ET RÉACTION (Lag Features)
-    # "Mémoire des tours précédents" : Ce que l'autre a fait au tour t-1
-    df['p1_prev_move'] = df.groupby('game_id')['p1_numeric'].shift(1).fillna(1) # On suppose coop au t=0
-    df['p2_prev_move'] = df.groupby('game_id')['p2_numeric'].shift(1).fillna(1)
+    conditions_p2 = [
+        (df['p1_prev_move'] == 0) & (df['p2_numeric'] == 1),
+        (df['p1_prev_move'] == 0) & (df['p2_numeric'] == 0),
+        (df['p1_prev_move'] == 1)
+    ]
+    df['p2_forgiveness_score'] = np.select(conditions_p2, choices, default=np.nan)
 
-    # 4. COLONNES DÉRIVÉES COMPLEXES
-    
-    # A. Détection de la Trahison (Betrayal)
-    # P1 coopère MAIS P2 trahit
-    df['is_p1_betrayed'] = ((df['p1_move'] == 'COOPERATE') & (df['p2_move'] == 'DEFECT')).astype(int)
-    df['is_p2_betrayed'] = ((df['p2_move'] == 'COOPERATE') & (df['p1_move'] == 'DEFECT')).astype(int)
+    # 4. TENDANCES (Rolling Windows)
+    df['p1_rolling_coop'] = df.groupby('game_id')['p1_numeric'].transform(lambda x: x.rolling(10, min_periods=1).mean())
+    df['p2_rolling_coop'] = df.groupby('game_id')['p2_numeric'].transform(lambda x: x.rolling(10, min_periods=1).mean())
 
-    # B. Tendance à Pardonner (Forgiveness)
-    # Définition : Si l'adversaire m'a trahi au tour précédent (t-1), est-ce que je coopère au tour actuel (t) ?
-    # Condition : (Adversaire t-1 == 0) ET (Moi t == 1)
-    
-    # Pardon de P1
-    df['p1_forgives'] = np.where(
-        (df['p2_prev_move'] == 0) & (df['p1_numeric'] == 1), 1, 0
-    )
-    # On met NaN si l'occasion de pardonner ne s'est pas présentée (pas de trahison précédente) pour ne pas fausser la moyenne
-    df.loc[df['p2_prev_move'] == 1, 'p1_forgives'] = np.nan
+    # Score cumulé moyen
+    df['p1_score_avg'] = df.groupby('game_id')['p1_score_turn'].transform(lambda x: x.expanding().mean())
+    df['p2_score_avg'] = df.groupby('game_id')['p2_score_turn'].transform(lambda x: x.expanding().mean())
 
-    # Pardon de P2
-    df['p2_forgives'] = np.where(
-        (df['p1_prev_move'] == 0) & (df['p2_numeric'] == 1), 1, 0
-    )
-    df.loc[df['p1_prev_move'] == 1, 'p2_forgives'] = np.nan
-
-    # C. Score Relatif (Qui gagne à ce tour ?)
-    df['score_diff'] = df['p1_score_turn'] - df['p2_score_turn']
-    
     return df
 
-def save_data(df, processed_path="data/processed"):
+def save_processed_data(df):
     """
-    LOAD : Sauvegarde en Parquet pour l'analyse
+    LOAD : Sauvegarde en Parquet.
     """
-    if df.empty:
-        print("⚠️ DataFrame vide, rien à sauvegarder.")
-        return
-
-    os.makedirs(processed_path, exist_ok=True)
-    output_file = os.path.join(processed_path, "tournament_results_enriched.parquet")
+    os.makedirs(PROCESSED_PATH, exist_ok=True)
+    output_path = os.path.join(PROCESSED_PATH, OUTPUT_FILE)
     
-    # Sauvegarde en Parquet (Format colonnaire optimisé Big Data)
-    df.to_parquet(output_file, index=False)
-    print(f"✅ Données transformées sauvegardées : {output_file}")
-    print(f"📊 Dimensions finales : {df.shape}")
-    print("Aperçu des colonnes dérivées :")
-    print(df[['round', 'p1_move', 'p2_prev_move', 'p1_forgives', 'p1_trend_5t']].tail())
+    df.to_parquet(output_path, index=False)
+    print(f"💾 SUCCÈS : Fichier Parquet créé -> {output_path}")
+    
+    # Aperçu final pour confirmer
+    print("\n--- Aperçu des données finales ---")
+    print(df[['game_id', 'p1_strategy', 'p1_rolling_coop', 'p1_forgiveness_score']].tail(3))
 
+# --- BLOC D'EXÉCUTION (C'est ce qui manquait !) ---
 if __name__ == "__main__":
-    # Pipeline complet
+    print("--- Démarrage ETL ---")
     df_raw = load_raw_data()
     if not df_raw.empty:
         df_enriched = enrich_data(df_raw)
-        save_data(df_enriched)
+        save_processed_data(df_enriched)
+    else:
+        print("Fin prématurée : Pas de données.")
